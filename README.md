@@ -12,8 +12,11 @@ Codex -> CLIProxyAPI -> agy-shim :8323 -(ACP stdio)-> agy acp -> Google
 ## Requirements
 
 - Linux with systemd user units, Python 3.8+
-- `agy` CLI installed and signed in (`agy`, or `agy acp --login`)
-- CLIProxyAPI with `openai-compatibility`
+- `agy` CLI installed and signed in (`agy`, or `agy acp --login`); tested with 1.5.18.
+  Available models depend on the signed-in account's tier.
+- [CLIProxyAPI](https://github.com/router-for-me/CLIProxyAPI) v7.2.113 or later (adds
+  `support-prompt-cache-key`); verified end to end on upstream v7.2.158.
+- Codex CLI using the Responses API; tested with 0.171.0.
 
 ## Setup
 

@@ -70,16 +70,11 @@ def image_blocks(content):
 
 
 def anchors(messages):
-    """One identity per message. Assistant text is ignored (it is our own output);
-    its tool-call ids are kept because they bind suspended calls."""
-    out = []
-    for m in messages:
-        if m["role"] == "assistant":
-            out.append("a:" + ",".join(tc["id"] for tc in m.get("tool_calls") or []))
-        else:
-            raw = json.dumps([m["role"], m.get("content"), m.get("tool_call_id")], sort_keys=True)
-            out.append(hashlib.sha256(raw.encode()).hexdigest())
-    return out
+    """Identity of each non-assistant message. Assistant messages are our own output, and
+    CLIProxyAPI regroups them (a trailing reasoning-only message later merges into the next
+    text and tool calls), so they carry no identity; tool results bind calls by id."""
+    return [hashlib.sha256(json.dumps([m["role"], m.get("content"), m.get("tool_call_id")], sort_keys=True).encode()).hexdigest()
+            for m in messages if m["role"] != "assistant"]
 
 
 def transcript(messages):
@@ -311,17 +306,14 @@ class Shim:
             return None, "instructions changed"
         if ids[:len(conv.anchors)] != conv.anchors:
             first = next(i for i in range(len(conv.anchors)) if i >= len(ids) or ids[i] != conv.anchors[i])
-            role = messages[first]["role"] if first < len(messages) else "end"
-            return None, f"history diverged at message {first} ({role}) of {len(conv.anchors)} known"
-        tail = messages[len(conv.anchors):]
+            return None, f"history diverged at non-assistant message {first} of {len(conv.anchors)} known"
+        known = [i for i, m in enumerate(messages) if m["role"] != "assistant"][len(conv.anchors) - 1]
+        tail = [m for m in messages[known + 1:] if m["role"] != "assistant"]
         if conv.pending:
-            calls = [tc["id"] for m in tail if m["role"] == "assistant" for tc in m.get("tool_calls") or []]
             results = [m.get("tool_call_id") for m in tail if m["role"] == "tool"]
-            ok = set(calls) == set(results) == set(conv.pending)
-            return (tail, None) if ok else (None, f"expected results for {sorted(conv.pending)}, got calls={calls} results={results}")
-        while tail and tail[0]["role"] == "assistant" and not tail[0].get("tool_calls"):
-            tail = tail[1:]
-        if not tail or any(m["role"] in ("assistant", "tool") for m in tail):
+            ok = set(results) == set(conv.pending)
+            return (tail, None) if ok else (None, f"expected results for {sorted(conv.pending)}, got {results}")
+        if not tail or any(m["role"] == "tool" for m in tail):
             return None, f"unexpected tail roles {[m['role'] for m in tail]}"
         return tail, None
 

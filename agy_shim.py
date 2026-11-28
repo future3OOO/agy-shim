@@ -77,21 +77,22 @@ def anchors(messages):
             for m in messages if m["role"] != "assistant"]
 
 
-def transcript(messages):
-    lines = []
+def blocks(messages):
+    """ACP prompt blocks for chat messages, keeping their images. Non-user messages are labelled."""
+    out = []
     for m in messages:
         role, body = m["role"], text_of(m.get("content"))
+        if role == "tool":
+            body = f"[tool result id={m.get('tool_call_id')}]\n{body}"
+        elif role != "user" and body:
+            body = f"[{role}]\n{body}"
         if role == "assistant":
-            if body:
-                lines.append(f"[assistant]\n{body}")
-            for tc in m.get("tool_calls") or []:
-                fn = tc["function"]
-                lines.append(f"[assistant called tool {fn['name']} id={tc['id']}]\n{fn.get('arguments', '')}")
-        elif role == "tool":
-            lines.append(f"[tool result id={m.get('tool_call_id')}]\n{body}")
-        else:
-            lines.append(f"[{role}]\n{body}")
-    return "\n\n".join(lines)
+            body += "".join(f"\n[assistant called tool {tc['function']['name']} id={tc['id']}]\n{tc['function'].get('arguments', '')}"
+                            for tc in m.get("tool_calls") or [])
+        if body:
+            out.append({"type": "text", "text": body})
+        out.extend(image_blocks(m.get("content")))
+    return out
 
 
 class Acp:
@@ -174,6 +175,7 @@ class Conversation:
         self.config = {}
         self.used = 0
         self.last_used = time.monotonic()
+        self.cancelled = False
         self.dead = False
 
     async def open(self, model, effort):
@@ -198,6 +200,22 @@ class Conversation:
         task = asyncio.ensure_future(self.shim.acp.request("session/prompt", {"sessionId": self.session_id, "prompt": blocks}))
         task.add_done_callback(lambda t: self.events.put_nowait(("error", t.exception()) if t.exception() else ("done", t.result())))
 
+    def interrupt(self):
+        """Codex abandoned the in-flight response (a steer drops unread output, see codex-rs
+        session/turn.rs): cancel agy's turn and keep the session for the follow-up request."""
+        self.cancelled = True
+        self.shim.acp.notify("session/cancel", {"sessionId": self.session_id})
+        for fut in self.pending.values():
+            if not fut.done():
+                fut.set_exception(Burned())
+
+    async def settle(self):
+        """Wait for the cancelled turn to close and drop its unread output. agy sends every update
+        of a turn before that turn's session/prompt response, so its done event is the boundary."""
+        while (await self.events.get())[0] not in ("done", "error"):
+            pass
+        self.cancelled = False
+
     def on_update(self, update):
         kind = update.get("sessionUpdate")
         if kind == "agent_message_chunk":
@@ -208,7 +226,7 @@ class Conversation:
             self.used = update.get("used", self.used)
 
     async def call(self, name, arguments):
-        if self.dead:
+        if self.dead or self.cancelled:
             raise Burned()
         call_id = "call_" + uuid.uuid4().hex[:24]
         fut = asyncio.get_running_loop().create_future()
@@ -270,10 +288,12 @@ class Shim:
             else:
                 await conv.configure(body.get("model"), body.get("reasoning_effort"))
                 results = [m for m in tail if m["role"] == "tool"]
+                if conv.pending and not results:
+                    # A steer: Codex dropped the response carrying the call, unread.
+                    conv.interrupt()
                 if results:
-                    # Messages Codex sends alongside tool results (context updates, or a user
-                    # message after an interrupt) cannot join a suspended turn on their own,
-                    # so they reach the model with the last result.
+                    # Messages Codex sends alongside tool results (context updates) cannot join a
+                    # suspended turn on their own, so they reach the model with the last result.
                     extra = "".join(f"\n\n[{m['role']}]\n{text_of(m.get('content'))}" for m in tail if m["role"] not in ("assistant", "tool"))
                     for i, m in enumerate(results):
                         text = text_of(m.get("content")) + (extra if i == len(results) - 1 else "")
@@ -281,7 +301,9 @@ class Shim:
                         content = ([{"type": "text", "text": text}] if text else []) + image_blocks(m.get("content"))
                         conv.pending[m["tool_call_id"]].set_result(content)
                 else:
-                    conv.prompt(self.blocks(tail))
+                    if conv.cancelled:
+                        await conv.settle()
+                    conv.prompt(blocks(tail))
             conv.anchors = ids
             conv.last_used = time.monotonic()
             self.evict()
@@ -311,7 +333,8 @@ class Shim:
         tail = [m for m in messages[known + 1:] if m["role"] != "assistant"]
         if conv.pending:
             results = [m.get("tool_call_id") for m in tail if m["role"] == "tool"]
-            ok = set(results) == set(conv.pending)
+            # Codex either returns every pending call's result or, on a steer, none of them.
+            ok = set(results) == set(conv.pending) or (not results and len(tail) > 0)
             return (tail, None) if ok else (None, f"expected results for {sorted(conv.pending)}, got {results}")
         if not tail or any(m["role"] == "tool" for m in tail):
             return None, f"unexpected tail roles {[m['role'] for m in tail]}"
@@ -331,23 +354,12 @@ class Shim:
         history = messages[lead:]
         if any(m["role"] in ("assistant", "tool") for m in history):
             log.warning("ledger miss for %s: rebuilding from %d flattened messages", key[:12], len(history))
-            conv.prompt([{"type": "text", "text": (
-                "The conversation so far is recovered from the client's transcript below. Tool calls in it "
-                "already ran; their results are included.\n\n<transcript>\n" + transcript(history) +
-                "\n</transcript>\n\nContinue the conversation from its last message.")}])
+            conv.prompt([{"type": "text", "text": "The conversation so far is recovered from the client's transcript below. "
+                                                  "Tool calls in it already ran; their results are included.\n\n<transcript>"}]
+                        + blocks(history) + [{"type": "text", "text": "</transcript>\n\nContinue the conversation from its last message."}])
         else:
-            conv.prompt(self.blocks(history))
+            conv.prompt(blocks(history))
         return conv
-
-    @staticmethod
-    def blocks(messages):
-        out = []
-        for m in messages:
-            body = text_of(m.get("content"))
-            if body:
-                out.append({"type": "text", "text": body if m["role"] == "user" else f"[{m['role']}]\n{body}"})
-            out.extend(image_blocks(m.get("content")))
-        return out
 
     async def drain(self, conv, emit):
         while True:
@@ -377,7 +389,7 @@ class Shim:
     async def mcp(self, conv, msg):
         method, params = msg.get("method"), msg.get("params") or {}
         if "id" not in msg:
-            if method == "notifications/cancelled":
+            if method == "notifications/cancelled" and not conv.cancelled:
                 conv.burn(f"agy cancelled a tool call ({params.get('reason')})")
             return None
         if method == "initialize":
@@ -459,7 +471,7 @@ class Shim:
         except ConnectionError:
             conv = self.conversations.get(body.get("prompt_cache_key"))
             if conv:
-                conv.burn("client disconnected")
+                conv.interrupt()
             return
         if not stream:
             message = {"role": "assistant", "content": parts["content"] or None}

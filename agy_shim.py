@@ -303,7 +303,8 @@ class Shim:
         if conv is None or conv.dead:
             return None, None
         if conv.tools != tools:
-            return None, "tool set changed"
+            old, new = {t["name"] for t in conv.tools}, {t["name"] for t in tools}
+            return None, f"tool set changed: added {sorted(new - old)} removed {sorted(old - new)}"
         if conv.instructions != instructions:
             return None, "instructions changed"
         if ids[:len(conv.anchors)] != conv.anchors:
@@ -367,12 +368,14 @@ class Shim:
                                             "function": {"name": name, "arguments": arguments}}]})
                 return "tool_calls", {"prompt_tokens": conv.used, "completion_tokens": 0, "total_tokens": conv.used}
             elif event[0] == "done":
+                # agy's prompt usage sums every model call in the turn (one per tool round trip),
+                # so it is not context size. Codex sizes its context window from this usage;
+                # report agy's current context occupancy instead.
                 u = event[1].get("usage", {})
-                return "stop", {
-                    "prompt_tokens": u.get("inputTokens", 0), "completion_tokens": u.get("outputTokens", 0),
-                    "total_tokens": u.get("totalTokens", 0),
-                    "prompt_tokens_details": {"cached_tokens": u.get("cachedReadTokens", 0)},
-                    "completion_tokens_details": {"reasoning_tokens": u.get("thoughtTokens", 0)}}
+                output = min(u.get("outputTokens", 0), conv.used)
+                return "stop", {"prompt_tokens": conv.used - output, "completion_tokens": output,
+                                "total_tokens": conv.used,
+                                "completion_tokens_details": {"reasoning_tokens": u.get("thoughtTokens", 0)}}
             else:
                 conv.burn(f"prompt failed: {event[1]}")
                 raise event[1]

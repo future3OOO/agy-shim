@@ -58,9 +58,11 @@ After switching agy accounts or replacing the pinned binary:
 - A tool call suspends agy's turn, goes to Codex as an OpenAI tool call, and resumes
   when Codex sends the result. agy runs calls one at a time.
 - agy's built-in tools are denied by a PreToolUse hook and the permission handler.
+- Steering (sending a message while a turn runs) cancels agy's turn with ACP
+  `session/cancel` and continues in the same session.
 - Codex's transcript is authoritative. A request that no longer extends the live
-  session (compaction, resume, interrupt, restart) rebuilds it from a flattened
-  transcript and logs `ledger miss`.
+  session (compaction, resume, tool set change, restart) rebuilds it from the
+  transcript, images included, and logs `ledger miss`.
 - agy cancels a tool call after 3 minutes; the next request rebuilds the session.
 - Each live session is one agy worker (~240 MB). Idle sessions beyond
   `AGY_SHIM_MAX_SESSIONS` close least recently used first.

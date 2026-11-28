@@ -59,6 +59,14 @@ After switching agy accounts or replacing the pinned binary:
 - A tool call suspends agy's turn, goes to Codex as an OpenAI tool call, and resumes
   when Codex sends the result. agy runs calls one at a time.
 - agy's built-in tools are denied by a PreToolUse hook and the permission handler.
+- Codex's instructions are sent as user prompt text, not system prompt. This is a
+  design choice made in CLIProxyAPI, not the shim: our build converts Codex's
+  `developer` messages to `user`, so agy's system prompt carries only the shim's
+  tool note. The shim appends leading `system`/`developer` messages to agy's system
+  prompt; upstream CLIProxyAPI keeps the `developer` role since commit `00b7677`, so
+  on upstream the instructions go there instead. We keep the user placement because
+  it is the configuration verified in production, and a November 2026 report says
+  Antigravity can reject harness instructions in the system prompt with a false 429.
 - Steering (sending a message while a turn runs) cancels agy's turn with ACP
   `session/cancel` and continues in the same session.
 - Codex's transcript is authoritative. A request that no longer extends the live

@@ -14,10 +14,12 @@ Codex -> CLIProxyAPI -> agy-shim :8323 -(ACP stdio)-> agy acp -> Google
 - Linux with systemd user units, Python 3.8+
 - `agy` CLI installed and signed in (`agy`, or `agy acp --login`); tested with 1.5.18.
   Available models depend on the signed-in account's tier.
-- [CLIProxyAPI](https://github.com/router-for-me/CLIProxyAPI) v7.2.113 or later (adds
+- [CLIProxyAPI](https://github.com/router-for-me/CLIProxyAPI)\* v7.2.113 or later (adds
   `support-prompt-cache-key`); verified end to end on upstream v8.1.8, including
   pasted images, `view_image` results, tool loops and follow-up turns.
 - Codex CLI using the Responses API; tested with 0.171.0.
+
+\* We run a modified CLIProxyAPI that sends Codex's `developer` messages as `user`.
 
 ## Setup
 
@@ -59,7 +61,6 @@ After switching agy accounts or replacing the pinned binary:
 - A tool call suspends agy's turn, goes to Codex as an OpenAI tool call, and resumes
   when Codex sends the result. agy runs calls one at a time.
 - agy's built-in tools are denied by a PreToolUse hook and the permission handler.
-- We run a CLIProxyAPI build that sends Codex's `developer` messages as `user`.
 - Steering (sending a message while a turn runs) cancels agy's turn with ACP
   `session/cancel` and continues in the same session.
 - Codex's transcript is authoritative. A request that no longer extends the live

@@ -35,7 +35,7 @@ DENY_REASON = "Built-in tools are disabled; use the provided MCP tools instead."
 EFFORTS = {"low": "low", "medium": "medium", "high": "high", "xhigh": "xhigh", "minimal": "low", "none": "low"}
 STARTUP_TIMEOUT = 60
 # Each live session holds an agy worker process (~240 MB); idle ones beyond this are closed.
-MAX_SESSIONS = int(os.environ.get("AGY_SHIM_MAX_SESSIONS", "4"))
+MAX_SESSIONS = int(os.environ.get("AGY_SHIM_MAX_SESSIONS", "12"))
 
 
 def hook_main():

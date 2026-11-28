@@ -23,6 +23,10 @@ Codex --> CLIProxyAPI :8317 (openai-compatibility "antigravity-acp")
   from a flattened transcript and logs `ledger miss`.
 - agy cancels an MCP call after 3 minutes; the shim then discards the session,
   and the next request rebuilds it.
+- Each live session holds an agy worker process (~240 MB). Beyond
+  `AGY_SHIM_MAX_SESSIONS` (default 12) the least recently used idle session is
+  closed; sessions with a suspended tool call or an active request are never
+  closed. Restarting the shim closes all sessions.
 
 ## Run
 
@@ -37,4 +41,5 @@ HTTP MCP), `--disable-telemetry`, and `AGY_CLI_DISABLE_AUTO_UPDATE=1`. The
 shim exits if agy exits, and systemd restarts it.
 
 Environment: `AGY_SHIM_PORT` (8323), `AGY_SHIM_AGY` (binary path),
-`AGY_SHIM_API_KEY_FILE` (`~/.config/agy-shim/api_key`).
+`AGY_SHIM_API_KEY_FILE` (`~/.config/agy-shim/api_key`),
+`AGY_SHIM_MAX_SESSIONS` (12).

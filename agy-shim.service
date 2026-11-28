@@ -1,0 +1,16 @@
+[Unit]
+Description=agy-shim: OpenAI chat-completions bridge to the official agy acp binary
+After=network.target
+
+[Service]
+Type=simple
+WorkingDirectory=%h/projects/agy-shim
+ExecStart=/usr/bin/python3 %h/projects/agy-shim/agy_shim.py
+Environment=AGY_SHIM_PORT=8323
+Environment=AGY_SHIM_AGY=%h/.local/share/agy-shim/agy
+Restart=on-failure
+RestartSec=3
+UMask=0077
+
+[Install]
+WantedBy=default.target

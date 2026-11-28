@@ -15,7 +15,8 @@ Codex -> CLIProxyAPI -> agy-shim :8323 -(ACP stdio)-> agy acp -> Google
 - `agy` CLI installed and signed in (`agy`, or `agy acp --login`); tested with 1.5.18.
   Available models depend on the signed-in account's tier.
 - [CLIProxyAPI](https://github.com/router-for-me/CLIProxyAPI) v7.2.113 or later (adds
-  `support-prompt-cache-key`); verified end to end on upstream v7.2.158.
+  `support-prompt-cache-key`); verified end to end on upstream v8.1.8, including
+  pasted images, `view_image` results, tool loops and follow-up turns.
 - Codex CLI using the Responses API; tested with 0.171.0.
 
 ## Setup

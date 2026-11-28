@@ -281,8 +281,10 @@ class Shim:
                     # so they reach the model with the last result.
                     extra = "".join(f"\n\n[{m['role']}]\n{text_of(m.get('content'))}" for m in tail if m["role"] not in ("assistant", "tool"))
                     for i, m in enumerate(results):
-                        output = text_of(m.get("content")) + (extra if i == len(results) - 1 else "")
-                        conv.pending[m["tool_call_id"]].set_result(output)
+                        text = text_of(m.get("content")) + (extra if i == len(results) - 1 else "")
+                        # MCP image content has the same shape as the ACP image blocks.
+                        content = ([{"type": "text", "text": text}] if text else []) + image_blocks(m.get("content"))
+                        conv.pending[m["tool_call_id"]].set_result(content)
                 else:
                     conv.prompt(self.blocks(tail))
             conv.anchors = ids
@@ -396,7 +398,7 @@ class Shim:
                 output = await conv.call(params["name"], params.get("arguments") or {})
             except Burned:
                 return {"jsonrpc": "2.0", "id": msg["id"], "error": {"code": -32000, "message": "conversation was reset"}}
-            result = {"content": [{"type": "text", "text": output}]}
+            result = {"content": output}
         elif method == "ping":
             result = {}
         else:

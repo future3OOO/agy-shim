@@ -328,7 +328,11 @@ class Shim:
         conv = Conversation(self, key, tools, instructions)
         self.conversations[key] = conv
         self.by_token[conv.token] = conv
-        await conv.open(body.get("model"), body.get("reasoning_effort"))
+        try:
+            await conv.open(body.get("model"), body.get("reasoning_effort"))
+        except AcpError as err:
+            conv.burn(f"session setup failed: {err}")
+            raise
         history = messages[lead:]
         if any(m["role"] in ("assistant", "tool") for m in history):
             log.warning("ledger miss for %s: rebuilding from %d flattened messages", key[:12], len(history))

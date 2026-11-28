@@ -1,45 +1,76 @@
 # agy-shim
 
-OpenAI chat-completions endpoint backed by Google's official `agy acp` binary,
-so Codex can use Antigravity models through CLIProxyAPI with native tool calls.
+OpenAI chat-completions endpoint backed by Google's official `agy acp` binary.
+Lets Codex use Antigravity models through CLIProxyAPI with native tool calls.
+Single Python file, standard library only.
 
 ```text
-Codex --> CLIProxyAPI :8317 (openai-compatibility "antigravity-acp")
-      --> agy-shim :8323 --(ACP stdio)--> agy acp --process-per-session --> Google
-                ^------(HTTP MCP: Codex's tools)------'
+Codex -> CLIProxyAPI -> agy-shim :8323 -(ACP stdio)-> agy acp -> Google
+                            ^-------(HTTP MCP: Codex's tools)------'
 ```
 
-- Each Codex conversation (`prompt_cache_key`) owns one agy ACP session.
-  CLIProxyAPI must forward the key: `support-prompt-cache-key: true`.
-- Codex's tools are served to agy over HTTP MCP. A model tool call suspends
-  agy's turn inside MCP `tools/call`, goes back to Codex as an OpenAI tool
-  call, and resumes when Codex sends the result. agy runs tool calls one at a
-  time, so each call is one Codex round trip.
-- agy's built-in tools are denied by a PreToolUse hook (`agy_shim.py hook`)
-  installed in agy's empty working directory, and by the permission handler.
-  The system prompt tells the model to use only the MCP tools.
-- Codex's transcript is authoritative. A request that does not extend the
-  live session (compaction, resume, restart, interrupt) rebuilds the session
-  from a flattened transcript and logs `ledger miss`.
-- agy cancels an MCP call after 3 minutes; the shim then discards the session,
-  and the next request rebuilds it.
-- Each live session holds an agy worker process (~240 MB). Beyond
-  `AGY_SHIM_MAX_SESSIONS` (default 12) the least recently used idle session is
-  closed; sessions with a suspended tool call or an active request are never
-  closed. Restarting the shim closes all sessions.
+## Requirements
 
-## Run
+- Linux with systemd user units, Python 3.8+
+- `agy` CLI installed and signed in (`agy`, or `agy acp --login`)
+- CLIProxyAPI with `openai-compatibility`
+
+## Setup
 
 ```bash
-mkdir -p ~/.local/share/agy-shim && cp ~/.local/bin/agy ~/.local/share/agy-shim/agy   # pinned binary
+git clone https://github.com/future3OOO/agy-shim ~/projects/agy-shim   # path used by the unit
+mkdir -p ~/.local/share/agy-shim ~/.config/agy-shim
+cp ~/.local/bin/agy ~/.local/share/agy-shim/agy                          # pinned copy
 (umask 077; python3 -c 'import secrets;print(secrets.token_urlsafe(32))' > ~/.config/agy-shim/api_key)
-cp agy-shim.service ~/.config/systemd/user/ && systemctl --user enable --now agy-shim
+cp ~/projects/agy-shim/agy-shim.service ~/.config/systemd/user/
+systemctl --user daemon-reload && systemctl --user enable --now agy-shim
 ```
 
-agy is launched with `--process-per-session` (required for agy to advertise
-HTTP MCP), `--disable-telemetry`, and `AGY_CLI_DISABLE_AUTO_UPDATE=1`. The
-shim exits if agy exits, and systemd restarts it.
+CLIProxyAPI `config.yaml` (key from `~/.config/agy-shim/api_key`):
 
-Environment: `AGY_SHIM_PORT` (8323), `AGY_SHIM_AGY` (binary path),
-`AGY_SHIM_API_KEY_FILE` (`~/.config/agy-shim/api_key`),
-`AGY_SHIM_MAX_SESSIONS` (12).
+```yaml
+openai-compatibility:
+  - name: "antigravity-acp"
+    disable-cooling: true
+    support-prompt-cache-key: true   # required: sessions are keyed on it
+    base-url: "http://127.0.0.1:8323/v1"
+    api-key-entries:
+      - api-key: "<agy-shim api key>"
+    models:
+      - name: "gemini-4-neon"
+        alias: "gemini-4-neon"
+```
+
+List only models your agy account offers; others return `502 Unknown model ID`.
+
+Codex profile: `base_url` = CLIProxyAPI, `wire_api = "responses"`, and
+`web_search = "disabled"` (Codex executes every tool; agy's own tools are blocked).
+
+After switching agy accounts or replacing the pinned binary:
+`systemctl --user restart agy-shim`.
+
+## Behavior
+
+- One agy session per Codex conversation (`prompt_cache_key`).
+- A tool call suspends agy's turn, goes to Codex as an OpenAI tool call, and resumes
+  when Codex sends the result. agy runs calls one at a time.
+- agy's built-in tools are denied by a PreToolUse hook and the permission handler.
+- Codex's transcript is authoritative. A request that no longer extends the live
+  session (compaction, resume, interrupt, restart) rebuilds it from a flattened
+  transcript and logs `ledger miss`.
+- agy cancels a tool call after 3 minutes; the next request rebuilds the session.
+- Each live session is one agy worker (~240 MB). Idle sessions beyond
+  `AGY_SHIM_MAX_SESSIONS` close least recently used first.
+- agy runs with `--process-per-session` (needed for HTTP MCP), `--disable-telemetry`
+  and `AGY_CLI_DISABLE_AUTO_UPDATE=1`. If agy exits, the shim exits and systemd restarts it.
+
+## Configuration
+
+| Variable | Default |
+|---|---|
+| `AGY_SHIM_PORT` | `8323` |
+| `AGY_SHIM_AGY` | `~/.local/share/agy-shim/agy` |
+| `AGY_SHIM_API_KEY_FILE` | `~/.config/agy-shim/api_key` |
+| `AGY_SHIM_MAX_SESSIONS` | `12` |
+
+Logs: `journalctl --user -u agy-shim -f`

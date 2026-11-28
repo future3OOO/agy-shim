@@ -34,6 +34,8 @@ NUDGE = (
 DENY_REASON = "Built-in tools are disabled; use the provided MCP tools instead."
 EFFORTS = {"low": "low", "medium": "medium", "high": "high", "xhigh": "xhigh", "minimal": "low", "none": "low"}
 STARTUP_TIMEOUT = 60
+# Each live session holds an agy worker process (~240 MB); idle ones beyond this are closed.
+MAX_SESSIONS = int(os.environ.get("AGY_SHIM_MAX_SESSIONS", "4"))
 
 
 def hook_main():
@@ -176,6 +178,7 @@ class Conversation:
         self.events = asyncio.Queue()
         self.config = {}
         self.used = 0
+        self.last_used = time.monotonic()
         self.dead = False
 
     async def open(self, model, effort):
@@ -283,7 +286,17 @@ class Shim:
                 else:
                     conv.prompt(self.blocks(tail))
             conv.anchors = ids
+            conv.last_used = time.monotonic()
+            self.evict()
             return await self.drain(conv, emit)
+
+    def evict(self):
+        """Close the least recently used idle sessions beyond MAX_SESSIONS. Sessions with a
+        suspended tool call or an active request are never evicted."""
+        idle = sorted((c for c in self.conversations.values() if not c.pending and not self.locks[c.key].locked()),
+                      key=lambda c: c.last_used)
+        for conv in idle[:max(0, len(self.conversations) - MAX_SESSIONS)]:
+            conv.burn(f"evicted: more than {MAX_SESSIONS} live sessions")
 
     def continuation(self, conv, messages, ids, tools, instructions):
         """(new messages, None) when this request extends the live session, else (None, reason)."""

@@ -171,6 +171,8 @@ class Conversation:
         self.session_id = None
         self.anchors = []
         self.pending = {}
+        # Calls whose agy turn was abandoned while Codex still owes their results.
+        self.orphans = set()
         self.events = asyncio.Queue()
         self.config = {}
         self.used = 0
@@ -201,9 +203,12 @@ class Conversation:
         task.add_done_callback(lambda t: self.events.put_nowait(("error", t.exception()) if t.exception() else ("done", t.result())))
 
     def interrupt(self):
-        """Codex abandoned the in-flight response (a steer drops unread output, see codex-rs
-        session/turn.rs): cancel agy's turn and keep the session for the follow-up request."""
+        """Abandon agy's in-flight turn and keep the session. Either Codex dropped the response
+        (a steer drops unread output, see codex-rs session/turn.rs) or agy cancelled a call that
+        outlived its MCP deadline while Codex still runs it; the next request is prompted into
+        this session once the abandoned turn settles."""
         self.cancelled = True
+        self.orphans = set(self.pending)
         self.shim.acp.notify("session/cancel", {"sessionId": self.session_id})
         for fut in self.pending.values():
             if not fut.done():
@@ -266,11 +271,9 @@ class Shim:
         except AcpError as err:
             log.warning("session/close %s failed: %s", session_id, err)
 
-    async def turn(self, body, emit, thread):
+    async def turn(self, body, emit, key):
         """Run one Codex request; emit() receives OpenAI delta dicts. Returns (finish_reason, usage)."""
         messages = body["messages"]
-        # Codex gives sub-agents their root's prompt_cache_key; the thread id keeps them apart.
-        key = thread or body.get("prompt_cache_key")
         if not key:
             raise ValueError("prompt_cache_key is required (enable support-prompt-cache-key upstream)")
         lead = 0
@@ -292,7 +295,7 @@ class Shim:
                 if conv.pending and not results:
                     # A steer: Codex dropped the response carrying the call, unread.
                     conv.interrupt()
-                if results:
+                if results and not conv.orphans:
                     # Messages Codex sends alongside tool results (context updates) cannot join a
                     # suspended turn on their own, so they reach the model with the last result.
                     extra = "".join(f"\n\n[{m['role']}]\n{text_of(m.get('content'))}" for m in tail if m["role"] not in ("assistant", "tool"))
@@ -302,9 +305,11 @@ class Shim:
                         content = ([{"type": "text", "text": text}] if text else []) + image_blocks(m.get("content"))
                         conv.pending[m["tool_call_id"]].set_result(content)
                 else:
+                    # A new message, or results for calls whose agy turn was abandoned.
                     if conv.cancelled:
                         await conv.settle()
                     conv.prompt(blocks(tail))
+                    conv.orphans = set()
             conv.anchors = ids
             conv.last_used = time.monotonic()
             self.evict()
@@ -332,13 +337,11 @@ class Shim:
             return None, f"history diverged at non-assistant message {first} of {len(conv.anchors)} known"
         known = [i for i, m in enumerate(messages) if m["role"] != "assistant"][len(conv.anchors) - 1]
         tail = [m for m in messages[known + 1:] if m["role"] != "assistant"]
-        if conv.pending:
-            results = [m.get("tool_call_id") for m in tail if m["role"] == "tool"]
-            # Codex either returns every pending call's result or, on a steer, none of them.
-            ok = set(results) == set(conv.pending) or (not results and len(tail) > 0)
-            return (tail, None) if ok else (None, f"expected results for {sorted(conv.pending)}, got {results}")
-        if not tail or any(m["role"] == "tool" for m in tail):
-            return None, f"unexpected tail roles {[m['role'] for m in tail]}"
+        results = [m.get("tool_call_id") for m in tail if m["role"] == "tool"]
+        owed = set(conv.pending) or conv.orphans
+        # Codex returns every owed call's result or, on a steer, none of them.
+        if not tail or (results and set(results) != owed):
+            return None, f"expected results for {sorted(owed)}, got {[m['role'] for m in tail]} {results}"
         return tail, None
 
     async def rebuild(self, old, key, messages, lead, tools, instructions, body, miss):
@@ -390,8 +393,9 @@ class Shim:
     async def mcp(self, conv, msg):
         method, params = msg.get("method"), msg.get("params") or {}
         if "id" not in msg:
-            if method == "notifications/cancelled" and not conv.cancelled:
-                conv.burn(f"agy cancelled a tool call ({params.get('reason')})")
+            if method == "notifications/cancelled" and conv.pending and not conv.cancelled:
+                log.info("conversation %s: agy cancelled a tool call (%s); awaiting its result", conv.key[:12], params.get("reason"))
+                conv.interrupt()
             return None
         if method == "initialize":
             result = {"protocolVersion": params.get("protocolVersion"), "capabilities": {"tools": {}},
@@ -438,11 +442,13 @@ class Shim:
         if method == "POST" and path == "/v1/chat/completions":
             if headers.get("authorization") != f"Bearer {self.api_key}":
                 return respond(writer, 401, {"error": {"message": "invalid api key"}})
-            await self.chat(json.loads(body), writer, headers.get("x-codex-thread-id"))
+            body = json.loads(body)
+            # Codex gives sub-agents their root's prompt_cache_key; the thread id keeps them apart.
+            await self.chat(body, writer, headers.get("x-codex-thread-id") or body.get("prompt_cache_key"))
             return False
         return respond(writer, 405 if path.startswith("/mcp/") else 404, {"error": "not found"})
 
-    async def chat(self, body, writer, thread):
+    async def chat(self, body, writer, key):
         model, stream = body.get("model"), body.get("stream", False)
         base = {"id": "chatcmpl-" + uuid.uuid4().hex, "created": int(time.time()), "model": model}
         parts = {"content": "", "reasoning_content": "", "tool_calls": []}
@@ -461,7 +467,7 @@ class Shim:
             await writer.drain()
 
         try:
-            finish, usage = await self.turn(body, emit, thread)
+            finish, usage = await self.turn(body, emit, key)
         except (ValueError, KeyError, AcpError) as err:
             log.warning("request failed: %s", err)
             if started:
@@ -470,7 +476,7 @@ class Shim:
                 respond(writer, 400 if isinstance(err, (ValueError, KeyError)) else 502, {"error": {"message": str(err)}})
             return
         except ConnectionError:
-            conv = self.conversations.get(body.get("prompt_cache_key"))
+            conv = self.conversations.get(key)
             if conv:
                 conv.interrupt()
             return

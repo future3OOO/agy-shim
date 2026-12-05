@@ -69,7 +69,8 @@ After switching agy accounts or replacing the pinned binary:
 - Codex's transcript is authoritative. A request that no longer extends the live
   session (compaction, resume, tool set change, restart) rebuilds it from the
   transcript, images included, and logs `ledger miss`.
-- agy cancels a tool call after 3 minutes; the next request rebuilds the session.
+- agy cancels a tool call after 3 minutes. The shim ends that agy turn and prompts the
+  call's result into the same session when Codex returns it.
 - Each live session is one agy worker (~240 MB). Idle sessions beyond
   `AGY_SHIM_MAX_SESSIONS` close least recently used first.
 - agy runs with `--process-per-session` (needed for HTTP MCP), `--disable-telemetry`

@@ -266,10 +266,11 @@ class Shim:
         except AcpError as err:
             log.warning("session/close %s failed: %s", session_id, err)
 
-    async def turn(self, body, emit):
+    async def turn(self, body, emit, thread):
         """Run one Codex request; emit() receives OpenAI delta dicts. Returns (finish_reason, usage)."""
         messages = body["messages"]
-        key = body.get("prompt_cache_key")
+        # Codex gives sub-agents their root's prompt_cache_key; the thread id keeps them apart.
+        key = thread or body.get("prompt_cache_key")
         if not key:
             raise ValueError("prompt_cache_key is required (enable support-prompt-cache-key upstream)")
         lead = 0
@@ -437,11 +438,11 @@ class Shim:
         if method == "POST" and path == "/v1/chat/completions":
             if headers.get("authorization") != f"Bearer {self.api_key}":
                 return respond(writer, 401, {"error": {"message": "invalid api key"}})
-            await self.chat(json.loads(body), writer)
+            await self.chat(json.loads(body), writer, headers.get("x-codex-thread-id"))
             return False
         return respond(writer, 405 if path.startswith("/mcp/") else 404, {"error": "not found"})
 
-    async def chat(self, body, writer):
+    async def chat(self, body, writer, thread):
         model, stream = body.get("model"), body.get("stream", False)
         base = {"id": "chatcmpl-" + uuid.uuid4().hex, "created": int(time.time()), "model": model}
         parts = {"content": "", "reasoning_content": "", "tool_calls": []}
@@ -460,7 +461,7 @@ class Shim:
             await writer.drain()
 
         try:
-            finish, usage = await self.turn(body, emit)
+            finish, usage = await self.turn(body, emit, thread)
         except (ValueError, KeyError, AcpError) as err:
             log.warning("request failed: %s", err)
             if started:

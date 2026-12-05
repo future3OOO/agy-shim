@@ -39,6 +39,8 @@ openai-compatibility:
   - name: "antigravity-acp"
     disable-cooling: true
     support-prompt-cache-key: true   # required: sessions are keyed on it
+    headers:
+      X-Codex-Thread-Id: "$thread-id"   # keeps sub-agents apart from their parent
     base-url: "http://127.0.0.1:8323/v1"
     api-key-entries:
       - api-key: "<agy-shim api key>"
@@ -57,7 +59,8 @@ After switching agy accounts or replacing the pinned binary:
 
 ## Behavior
 
-- One agy session per Codex conversation (`prompt_cache_key`).
+- One agy session per Codex thread (`X-Codex-Thread-Id`, else `prompt_cache_key`;
+  Codex gives sub-agents their parent's `prompt_cache_key`).
 - A tool call suspends agy's turn, goes to Codex as an OpenAI tool call, and resumes
   when Codex sends the result. agy runs calls one at a time.
 - agy's built-in tools are denied by a PreToolUse hook and the permission handler.

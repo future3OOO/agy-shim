@@ -34,8 +34,11 @@ NUDGE = (
 DENY_REASON = "Built-in tools are disabled; use the provided MCP tools instead."
 EFFORTS = {"low": "low", "medium": "medium", "high": "high", "xhigh": "xhigh", "minimal": "low", "none": "low"}
 STARTUP_TIMEOUT = 60
-# Each live session holds an agy worker process (~240 MB); idle ones beyond this are closed.
+# Each live session holds an agy worker process (~290 MB); idle ones beyond this are parked.
 MAX_SESSIONS = int(os.environ.get("AGY_SHIM_MAX_SESSIONS", "12"))
+# agy 1.5.18 keeps the first 191,583 bytes of a prompt's text and replaces the rest with
+# "<truncated N bytes>", so a rebuild that overflows loses its newest messages.
+PROMPT_BYTES = 190_000
 
 
 def hook_main():
@@ -166,6 +169,7 @@ class Conversation:
     def __init__(self, shim, key, tools, instructions):
         self.shim, self.key = shim, key
         self.token = secrets.token_urlsafe(24)
+        self.mcp = [{"type": "http", "name": MCP_SERVER, "url": f"http://127.0.0.1:{shim.port}/mcp/{self.token}", "headers": []}]
         self.tools = tools
         self.instructions = instructions
         self.session_id = None
@@ -179,17 +183,31 @@ class Conversation:
         self.last_used = time.monotonic()
         self.cancelled = False
         self.dead = False
+        # While parked: the close of this session's agy worker.
+        self.parked = None
 
     async def open(self, model, effort):
-        url = f"http://127.0.0.1:{self.shim.port}/mcp/{self.token}"
         system = "\n\n".join(filter(None, [NUDGE, self.instructions]))
         res = await self.shim.acp.request("session/new", {
-            "cwd": self.shim.workspace,
-            "mcpServers": [{"type": "http", "name": MCP_SERVER, "url": url, "headers": []}],
+            "cwd": self.shim.workspace, "mcpServers": self.mcp,
             "_meta": {"antigravity": {"systemPrompt": {"append": system}}}})
         self.session_id = res["sessionId"]
         self.shim.acp.sessions[self.session_id] = self
         await self.configure(model, effort)
+
+    def park(self):
+        """Free this session's agy worker. agy keeps the session's history, system prompt and
+        config on disk, so resume() reopens it natively on the conversation's next request."""
+        self.shim.acp.sessions.pop(self.session_id, None)
+        self.parked = asyncio.ensure_future(self.shim.close_session(self.session_id))
+
+    async def resume(self):
+        await self.parked
+        res = await self.shim.acp.request("session/resume", {"sessionId": self.session_id, "cwd": self.shim.workspace,
+                                                             "mcpServers": self.mcp})
+        self.parked = None
+        self.shim.acp.sessions[self.session_id] = self
+        self.config = {o["id"]: o.get("currentValue") for o in res.get("configOptions", [])}
 
     async def configure(self, model, effort):
         for option, value in (("model", model), ("thought_level", EFFORTS.get(effort or ""))):
@@ -252,7 +270,7 @@ class Conversation:
                 fut.set_exception(Burned())
         self.shim.conversations.pop(self.key, None)
         self.shim.by_token.pop(self.token, None)
-        if self.session_id:
+        if self.session_id and not self.parked:
             self.shim.acp.notify("session/cancel", {"sessionId": self.session_id})
             self.shim.acp.sessions.pop(self.session_id, None)
             asyncio.ensure_future(self.shim.close_session(self.session_id))
@@ -287,6 +305,11 @@ class Shim:
         async with self.locks.setdefault(key, asyncio.Lock()):
             conv = self.conversations.get(key)
             tail, miss = self.continuation(conv, messages, ids, tools, instructions)
+            if tail is not None and conv.parked:
+                try:
+                    await conv.resume()
+                except AcpError as err:
+                    tail, miss = None, f"session resume failed: {err}"
             if tail is None:
                 conv = await self.rebuild(conv, key, messages, lead, tools, instructions, body, miss)
             else:
@@ -316,12 +339,13 @@ class Shim:
             return await self.drain(conv, emit)
 
     def evict(self):
-        """Close the least recently used idle sessions beyond MAX_SESSIONS. Sessions with a
+        """Park the least recently used idle sessions beyond MAX_SESSIONS. Sessions with a
         suspended tool call or an active request are never evicted."""
-        idle = sorted((c for c in self.conversations.values() if not c.pending and not self.locks[c.key].locked()),
-                      key=lambda c: c.last_used)
-        for conv in idle[:max(0, len(self.conversations) - MAX_SESSIONS)]:
-            conv.burn(f"evicted: more than {MAX_SESSIONS} live sessions")
+        live = [c for c in self.conversations.values() if not c.parked]
+        idle = sorted((c for c in live if not c.pending and not self.locks[c.key].locked()), key=lambda c: c.last_used)
+        for conv in idle[:max(0, len(live) - MAX_SESSIONS)]:
+            log.info("conversation %s parked: more than %d live sessions", conv.key[:12], MAX_SESSIONS)
+            conv.park()
 
     def continuation(self, conv, messages, ids, tools, instructions):
         """(new messages, None) when this request extends the live session, else (None, reason)."""
@@ -357,10 +381,22 @@ class Shim:
             raise
         history = messages[lead:]
         if any(m["role"] in ("assistant", "tool") for m in history):
-            log.warning("ledger miss for %s: rebuilding from %d flattened messages", key[:12], len(history))
-            conv.prompt([{"type": "text", "text": "The conversation so far is recovered from the client's transcript below. "
+            # The newest messages that fit agy's prompt cap; the latest message is always kept.
+            parts = [blocks([m]) for m in history]
+            room, start = PROMPT_BYTES, len(parts)
+            while start:
+                size = sum(len(b["text"].encode()) for b in parts[start - 1] if b["type"] == "text")
+                if size > room and start < len(parts):
+                    break
+                room -= size
+                start -= 1
+            log.warning("ledger miss for %s: rebuilding from the newest %d of %d flattened messages",
+                        key[:12], len(parts) - start, len(parts))
+            omitted = f" (its oldest {start} messages are omitted)" if start else ""
+            conv.prompt([{"type": "text", "text": f"The conversation so far is recovered from the client's transcript below{omitted}. "
                                                   "Tool calls in it already ran; their results are included.\n\n<transcript>"}]
-                        + blocks(history) + [{"type": "text", "text": "</transcript>\n\nContinue the conversation from its last message."}])
+                        + [b for part in parts[start:] for b in part]
+                        + [{"type": "text", "text": "</transcript>\n\nContinue the conversation from its last message."}])
         else:
             conv.prompt(blocks(history))
         return conv

@@ -68,11 +68,13 @@ After switching agy accounts or replacing the pinned binary:
   `session/cancel` and continues in the same session.
 - Codex's transcript is authoritative. A request that no longer extends the live
   session (compaction, resume, tool set change, restart) rebuilds it from the
-  transcript, images included, and logs `ledger miss`.
+  transcript, images included, and logs `ledger miss`. agy drops prompt text past
+  ~191 KB, so a rebuild keeps the newest messages that fit.
 - agy cancels a tool call after 3 minutes. The shim ends that agy turn and prompts the
   call's result into the same session when Codex returns it.
-- Each live session is one agy worker (~240 MB). Idle sessions beyond
-  `AGY_SHIM_MAX_SESSIONS` close least recently used first.
+- Each live session is one agy worker (~290 MB). Idle sessions beyond
+  `AGY_SHIM_MAX_SESSIONS` are parked least recently used first: the worker exits and
+  the next request reopens the session with ACP `session/resume`, history intact.
 - agy runs with `--process-per-session` (needed for HTTP MCP), `--disable-telemetry`
   and `AGY_CLI_DISABLE_AUTO_UPDATE=1`. If agy exits, the shim exits and systemd restarts it.
 
